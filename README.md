@@ -1,6 +1,6 @@
 # PckApk
 
-Android app that embeds a selected Godot PCK into a selected Godot Android template APK, writes an `assets/_cl_` command-line file containing `--main-pack`, and signs the result with a locally generated AndroidKeyStore key.
+Android app that merges one or more Godot PCK files into a selected Godot Android template APK, writes an `assets/_cl_` command-line file containing `--main-pack`, and signs the result with a locally generated AndroidKeyStore key. Later packs in the list replace earlier files with matching paths.
 
 ## Project layout
 
@@ -16,10 +16,12 @@ PckApk/
         ├── AndroidManifest.xml
         ├── java/com/example/pckapk/
         │   ├── MainActivity.kt
-        │   └── ApkBuilder.kt
+        │   ├── ApkBuilder.kt
+        │   └── PckMerger.kt
         └── res/
             ├── layout/activity_main.xml
-            └── values/
+            ├── values/
+            └── values-night/
 ```
 
 ## Build
@@ -28,16 +30,17 @@ Open the project in Android Studio with Android SDK 35 installed and run `./grad
 
 ## Use
 
-1. Select the matching Godot Android template APK and the main `.pck`.
-2. Select an output location and wait for signing to finish.
-3. Install the resulting APK on a test device.
+1. Select the matching Godot Android template APK.
+2. Select multiple `.pck` files or a folder of packs. Reorder entries if needed; later packs replace earlier files with matching paths.
+3. Build and sign. The APK is saved to the Android `Download` folder.
+4. Choose **Install application** to launch Android's package installer.
 
 The APK is rewritten and then signed with a key stored in this app's AndroidKeyStore. Its signing identity is different from the original template; installed copies signed by another key cannot be updated in place. Clearing app data or uninstalling PckApk may make this locally generated signing key unavailable.
 
 ## Compatibility notes
 
 - The selected APK must be a valid Godot Android template from the same Godot version used to export the game.
-- The tool writes `assets/main.pck` and `assets/_cl_` with `--main-pack` arguments. It does not change the app package ID, binary manifest, SDK declarations, or game permissions.
-- ZIP entries that were stored remain stored. Their data alignment is maintained at 4 bytes, or 16 bytes for native `.so` files; the resulting APK is signed with APK Signature Schemes v1, v2, and v3.
-- Additional sidecar packs are not added; the UI selects one main pack.
+- The tool merges compatible, unencrypted PCK formats 1–3, then writes the merged archive as `assets/main.pck` and supplies `--main-pack` through `assets/_cl_`. It does not change the app package ID, binary manifest, SDK declarations, or game permissions.
+- ZIP entries that were stored remain stored. Their data alignment is maintained at 4 bytes, or 16 KiB for native `.so` files; the resulting APK is signed with APK Signature Schemes v1, v2, and v3.
+- Encrypted, sparse, mixed-format, and mixed Godot-major PCK sets are rejected rather than silently altered.
 - This does not make a desktop-only Godot project mobile-compatible. Mobile export settings, platform-specific assets, and touch controls may still be needed.

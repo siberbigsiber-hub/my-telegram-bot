@@ -12,16 +12,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
     defaultConfig {
         applicationId = "com.example.pckapk"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
-    }
-
-    kotlin {
-        jvmToolchain(17)
+        versionCode = 2
+        versionName = "2.0"
     }
 }
 
