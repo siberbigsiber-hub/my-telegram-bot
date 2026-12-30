@@ -51,7 +51,7 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.btnPck).setOnClickListener {
             AlertDialog.Builder(this)
                 .setItems(arrayOf("اختيار ملفات PCK", "اختيار مجلد")) { _, which ->
-                    if (which == 0) openDocument(REQUEST_PACKS, true) else openTree()
+                    if (which == 0) openDocument(REQUEST_PACKS, true) else openTree(REQUEST_TREE)
                 }
                 .show()
         }
