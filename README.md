@@ -1,6 +1,6 @@
 # PckApk
 
-Android app that merges one or more Godot PCK files into a selected Godot Android template APK, can add Godot Mono/C# assemblies to `.mono/assemblies/Release/`, writes an `assets/_cl_` command-line file containing `--main-pack`, and signs the result with a locally generated AndroidKeyStore key. Later packs in the list replace earlier files with matching paths.
+Android workspace containing two apps: **PckApk**, which merges Godot PCK files into an Android template APK, and **CrashSniffer**, a root-only diagnostic logger for virtual devices. PckApk can add Mono/C# assemblies to `.mono/assemblies/Release/`; later PCKs replace earlier matching paths.
 
 ## Project layout
 
@@ -10,24 +10,21 @@ PckApk/
 ├── settings.gradle.kts
 ├── build.gradle.kts
 ├── gradle.properties
-└── app/
+├── app/                         # PckApk
+│   └── src/main/...
+└── crashsniffer/                # CrashSniffer
     ├── build.gradle.kts
     └── src/main/
         ├── AndroidManifest.xml
-        ├── java/com/example/pckapk/
+        ├── java/com/example/crashsniffer/
         │   ├── MainActivity.kt
-        │   ├── ApkBuilder.kt
-        │   ├── PckMerger.kt
-        │   └── MonoAssemblies.kt
-        └── res/
-            ├── layout/activity_main.xml
-            ├── values/
-            └── values-night/
+        │   └── LoggerService.kt
+        └── res/...
 ```
 
 ## Build
 
-Open the project in Android Studio with Android SDK 35 installed and run `./gradlew :app:assembleDebug` (or `gradlew.bat :app:assembleDebug` on Windows). The GitHub Actions workflow also builds the debug APK and publishes it as the `PckApk-debug` artifact.
+Open the project in Android Studio with Android SDK 35 installed and run `./gradlew :app:assembleDebug :crashsniffer:assembleDebug` (or `gradlew.bat` on Windows). GitHub Actions uploads separate `PckApk-debug` and `CrashSniffer-debug` artifacts.
 
 ## Use
 
@@ -47,3 +44,7 @@ The APK is rewritten and then signed with a key stored in this app's AndroidKeyS
 - Encrypted, sparse, mixed-format, and mixed Godot-major PCK sets are rejected rather than silently altered.
 - Mono support expects `GodotSharp.dll` and `mscorlib.dll`; the selected Android BCL folder must include `mscorlib.dll`. `Mono.Android.dll` is recommended and a warning is shown if it is absent. This does not make desktop-only C# assemblies Android-compatible.
 - This does not make a desktop-only Godot project mobile-compatible. Mobile export settings, platform-specific assets, and touch controls may still be needed.
+
+## CrashSniffer
+
+CrashSniffer is a separate Android app module (`:crashsniffer`) for rooted virtual devices. It requires the user to grant root access, records logcat to a filtered log and a full unfiltered log, can optionally force-stop and launch the selected app, and attempts to append a matching recent tombstone. It does **not** clear device logs or change logcat buffer sizes. The full log can contain private data from other apps; the app shows a warning before capture, stores the files in its private app directory, and only exports them when the user explicitly shares or copies them. It cannot read tombstones or capture protected logs without working root access.

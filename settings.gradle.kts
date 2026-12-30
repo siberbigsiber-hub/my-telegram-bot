@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "PckApk"
 include(":app")
+include(":crashsniffer")
