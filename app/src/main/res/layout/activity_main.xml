@@ -69,12 +69,48 @@
             android:textAllCaps="false" />
 
         <Button
+            android:id="@+id/btnMono"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="3. اختيار مجلد بيانات Mono / C# (اختياري)"
+            android:textAllCaps="false" />
+
+        <TextView
+            android:id="@+id/txtMono"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="6dp"
+            android:text="data: لم يتم الاختيار" />
+
+        <Button
+            android:id="@+id/btnBcl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="مكتبات Android monodroid (مستحسن لألعاب C#)"
+            android:textAllCaps="false" />
+
+        <TextView
+            android:id="@+id/txtBcl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="6dp"
+            android:text="monodroid: لم يتم الاختيار" />
+
+        <Button
+            android:id="@+id/btnClearMono"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:text="إلغاء مجلدات C#"
+            android:textAllCaps="false" />
+
+        <Button
             android:id="@+id/btnBuild"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:enabled="false"
-            android:text="3. بناء وتوقيع APK"
+            android:text="4. بناء وتوقيع APK"
             android:textAllCaps="false" />
 
         <ProgressBar

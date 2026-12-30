@@ -198,7 +198,9 @@ object PckMerger {
         log: (String) -> Unit
     ) {
         val pathBytes = entries.map { it.path.toByteArray(Charsets.UTF_8) }
-        val pathLengths = pathBytes.map { align(it.size.toLong(), 4L).toInt() }
+        val pathLengths = pathBytes.map {
+            if (format == 1) it.size else align(it.size.toLong(), 4L).toInt()
+        }
         val recordLength = if (format == 1) 32 else 36
         val headerLength = when (format) {
             1 -> 84

@@ -21,6 +21,8 @@ class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private var templateUri: Uri? = null
     private val packs = mutableListOf<PckFile>()
+    private var monoDataUri: Uri? = null
+    private var monoBclUri: Uri? = null
     private var outputUri: Uri? = null
     private var busy = false
 
@@ -53,6 +55,17 @@ class MainActivity : Activity() {
                 }
                 .show()
         }
+        findViewById<Button>(R.id.btnMono).setOnClickListener {
+            openTree(REQUEST_MONO_DATA)
+        }
+        findViewById<Button>(R.id.btnBcl).setOnClickListener {
+            openTree(REQUEST_MONO_BCL)
+        }
+        findViewById<Button>(R.id.btnClearMono).setOnClickListener {
+            monoDataUri = null
+            monoBclUri = null
+            showMono()
+        }
         findViewById<Button>(R.id.btnClear).setOnClickListener {
             packs.clear()
             showPacks()
@@ -60,6 +73,7 @@ class MainActivity : Activity() {
         buildButton.setOnClickListener { buildApk() }
         installButton.setOnClickListener { installApk() }
         renderTemplate()
+        showMono()
         showPacks()
         updateControls()
     }
@@ -81,14 +95,14 @@ class MainActivity : Activity() {
         startActivityForResult(intent, requestCode)
     }
 
-    private fun openTree() {
+    private fun openTree(requestCode: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
             )
         }
-        startActivityForResult(intent, REQUEST_TREE)
+        startActivityForResult(intent, requestCode)
     }
 
     @Deprecated("Uses the platform document picker for broad Android version compatibility")
@@ -125,6 +139,20 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     appendStatus("تعذّر قراءة المجلد: ${e.message ?: e.javaClass.simpleName}")
                 }
+            }
+            REQUEST_MONO_DATA -> {
+                if (uri == null) return
+                persistReadPermission(uri)
+                monoDataUri = uri
+                showMono()
+                appendStatus("تم اختيار مجلد بيانات Mono.")
+            }
+            REQUEST_MONO_BCL -> {
+                if (uri == null) return
+                persistReadPermission(uri)
+                monoBclUri = uri
+                showMono()
+                appendStatus("تم اختيار مجلد مكتبات Android monodroid.")
             }
         }
     }
@@ -241,7 +269,12 @@ class MainActivity : Activity() {
     private fun buildApk() {
         val template = templateUri ?: return
         if (packs.isEmpty()) return
+        if (monoDataUri == null && monoBclUri != null) {
+            appendStatus("تم اختيار monodroid دون مجلد بيانات Mono؛ لن تُستخدم مكتباته.")
+        }
         val selectedPacks = packs.toList()
+        val monoData = monoDataUri
+        val monoBcl = monoBclUri
         setBusy(true)
         outputUri = null
         installButton.visibility = View.GONE
@@ -249,9 +282,10 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         worker.execute {
             try {
-                val result = ApkBuilder(applicationContext).build(template, selectedPacks) { message ->
-                    runOnUiThread { appendStatus(message) }
-                }
+                val result = ApkBuilder(applicationContext)
+                    .build(template, selectedPacks, monoData, monoBcl) { message ->
+                        runOnUiThread { appendStatus(message) }
+                    }
                 runOnUiThread {
                     outputUri = result
                     appendStatus("اكتمل البناء. حُفظ APK في مجلد Download.")
@@ -297,12 +331,37 @@ class MainActivity : Activity() {
         templateText.text = templateUri?.let { "القالب: ${displayName(it)}" } ?: "لم يتم اختيار القالب"
     }
 
+    private fun showMono() {
+        val dataLabel = monoDataUri?.let(::treeName) ?: "لم يتم الاختيار"
+        val bclLabel = monoBclUri?.let(::treeName) ?: "لم يتم الاختيار"
+        findViewById<TextView>(R.id.txtMono).text = "data: $dataLabel"
+        findViewById<TextView>(R.id.txtBcl).text = "monodroid: $bclLabel"
+    }
+
+    private fun treeName(uri: Uri): String =
+        contentResolver.query(
+            DocumentsContract.buildDocumentUriUsingTree(
+                uri,
+                DocumentsContract.getTreeDocumentId(uri)
+            ),
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val index = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
+        } ?: DocumentsContract.getTreeDocumentId(uri).substringAfterLast(':')
+
     private fun updateControls() {
         if (!::buildButton.isInitialized) return
         buildButton.isEnabled = !busy && templateUri != null && packs.isNotEmpty()
         findViewById<Button>(R.id.btnTemplate).isEnabled = !busy
         findViewById<Button>(R.id.btnPck).isEnabled = !busy
         findViewById<Button>(R.id.btnClear).isEnabled = !busy && packs.isNotEmpty()
+        findViewById<Button>(R.id.btnMono).isEnabled = !busy
+        findViewById<Button>(R.id.btnBcl).isEnabled = !busy
+        findViewById<Button>(R.id.btnClearMono).isEnabled = !busy
     }
 
     private fun setBusy(value: Boolean) {
@@ -335,6 +394,8 @@ class MainActivity : Activity() {
         const val REQUEST_TEMPLATE = 10
         const val REQUEST_PACKS = 11
         const val REQUEST_TREE = 12
+        const val REQUEST_MONO_DATA = 13
+        const val REQUEST_MONO_BCL = 14
         const val APK_MIME = "application/vnd.android.package-archive"
     }
 }

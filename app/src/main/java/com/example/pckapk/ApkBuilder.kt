@@ -50,7 +50,13 @@ private class CountingStream(out: OutputStream) : FilterOutputStream(out) {
 }
 
 class ApkBuilder(private val context: Context) {
-    fun build(templateUri: Uri, packs: List<PckFile>, log: (String) -> Unit): Uri {
+    fun build(
+        templateUri: Uri,
+        packs: List<PckFile>,
+        monoData: Uri?,
+        monoBcl: Uri?,
+        log: (String) -> Unit
+    ): Uri {
         require(packs.isNotEmpty()) { "اختر ملف PCK واحدًا على الأقل." }
         val workDir = File(context.cacheDir, "apk-build-${System.nanoTime()}").apply {
             if (!mkdirs()) throw IOException("تعذّر إنشاء مجلد العمل.")
@@ -63,12 +69,16 @@ class ApkBuilder(private val context: Context) {
             }
             validateTemplate(template)
 
+            val monoAssemblies =
+                if (monoData != null) MonoAssemblies.collect(context, monoData, monoBcl, log)
+                else emptyList()
+
             val mergedPack = File(workDir, "main.pck")
             PckMerger.merge(context.contentResolver, packs, mergedPack, log)
 
             val unsigned = File(workDir, "unsigned.apk")
             log("إضافة الحزمة المدمجة وملف أوامر Godot إلى القالب…")
-            repack(template, mergedPack, unsigned, log)
+            repack(template, mergedPack, unsigned, monoAssemblies, log)
             val signed = File(workDir, "signed.apk")
             log("توقيع APK…")
             sign(unsigned, signed)
@@ -89,10 +99,17 @@ class ApkBuilder(private val context: Context) {
         }
     }
 
-    private fun repack(template: File, mainPack: File, outputFile: File, log: (String) -> Unit) {
+    private fun repack(
+        template: File,
+        mainPack: File,
+        outputFile: File,
+        assemblies: List<PckFile>,
+        log: (String) -> Unit
+    ) {
         val commandLine = commandLine(listOf("--main-pack", "res://main.pck"))
         val counter = CountingStream(BufferedOutputStream(FileOutputStream(outputFile)))
         val names = HashSet<String>()
+        val replacementPaths = assemblies.map { "assets/${it.name}" }.toSet()
         ZipFile(template).use { input ->
             ZipOutputStream(counter, StandardCharsets.UTF_8).use { output ->
                 output.setLevel(6)
@@ -102,7 +119,8 @@ class ApkBuilder(private val context: Context) {
                     val entry = entries.nextElement()
                     if (isSignatureFile(entry.name) ||
                         entry.name == MAIN_PACK_PATH ||
-                        entry.name == COMMAND_LINE_PATH
+                        entry.name == COMMAND_LINE_PATH ||
+                        entry.name in replacementPaths
                     ) continue
                     if (!names.add(entry.name)) throw IOException("اسم ZIP مكرر في القالب: ${entry.name}")
                     copyEntry(input, entry, output, counter, buffer)
@@ -120,6 +138,19 @@ class ApkBuilder(private val context: Context) {
                 putStored(output, counter, commandEntry, commandLine.size.toLong(), commandCrc, 4)
                 output.write(commandLine)
                 output.closeEntry()
+
+                for (assembly in assemblies) {
+                    val entryName = "assets/${assembly.name}"
+                    if (!names.add(entryName)) {
+                        throw IOException("مسار Mono مكرر في APK: $entryName")
+                    }
+                    log("إضافة ${assembly.name}…")
+                    val (size, crc) = checksum(assembly.uri)
+                    val assemblyEntry = ZipEntry(entryName).apply { time = FIXED_TIME }
+                    putStored(output, counter, assemblyEntry, size, crc, 4)
+                    open(assembly.uri).use { it.copyTo(output, BUFFER_SIZE) }
+                    output.closeEntry()
+                }
             }
         }
         if (outputFile.length() >= Int.MAX_VALUE) {
@@ -274,6 +305,21 @@ class ApkBuilder(private val context: Context) {
         val crc = CRC32()
         var size = 0L
         FileInputStream(file).use { input ->
+            val buffer = ByteArray(BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                crc.update(buffer, 0, read)
+                size += read
+            }
+        }
+        return size to crc.value
+    }
+
+    private fun checksum(uri: Uri): Pair<Long, Long> {
+        val crc = CRC32()
+        var size = 0L
+        open(uri).use { input ->
             val buffer = ByteArray(BUFFER_SIZE)
             while (true) {
                 val read = input.read(buffer)
