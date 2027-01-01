@@ -3,159 +3,187 @@ package com.example.pckapk
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
 
 object MonoAssemblies {
-    private const val TARGET = ".mono/assemblies/Release/"
     private const val MAX_DEPTH = 64
+    private const val TARGET = ".mono/assemblies/Release"
+    private const val BUFFER_SIZE = 64 * 1024
 
-    fun collect(context: Context, data: Uri, bcl: Uri?, log: (String) -> Unit): List<PckFile> {
-        val found = LinkedHashMap<String, PckFile>()
-
-        fun add(path: String, uri: Uri) {
-            val clean = path.replace('\\', '/')
-            val parts = clean.split('/')
-            if (clean.isBlank() || parts.any { it.isBlank() || it == "." || it == ".." } ||
-                clean.startsWith('/') || clean.contains(':')
-            ) {
-                throw IOException("مسار مكتبة Mono غير صالح: $path")
+    fun validateMonodroid(context: Context, monodroid: Uri) {
+        var foundMonoAndroid = false
+        walkTree(context, monodroid) { name, _ ->
+            if (name.equals("Mono.Android.dll", ignoreCase = true)) {
+                foundMonoAndroid = true
             }
-            found[clean.lowercase(Locale.ROOT)] = PckFile(TARGET + clean, uri)
         }
+        if (!foundMonoAndroid) {
+            throw IOException(
+                "لم يتم العثور على Mono.Android.dll في مجلد monodroid. " +
+                    "انسخ Mono.Android.dll من bcl/godot_android_ext إلى مجلد monodroid ثم اختره مجددًا."
+            )
+        }
+    }
 
-        fun children(tree: Uri, documentId: String): List<Child> {
+    fun collect(
+        context: Context,
+        gameDlls: Uri?,
+        monodroid: Uri,
+        assetsDirectory: File,
+        log: (String) -> Unit
+    ): List<File> {
+        val assemblyDirectory = File(assetsDirectory, TARGET)
+        val flattenedDirectory = File(assetsDirectory, ".mono-assemblies-flat")
+        flattenedDirectory.deleteRecursively()
+        if (!flattenedDirectory.mkdirs()) {
+            throw IOException("تعذّر تجهيز مجلد DLL.")
+        }
+        val filesByName = LinkedHashMap<String, File>()
+        try {
+            if (gameDlls != null) {
+                log("قراءة ملفات DLL الخاصة باللعبة…")
+                walkTree(context, gameDlls) { name, uri ->
+                    copyDll(context, uri, name, flattenedDirectory, filesByName)
+                }
+            }
+
+            val extractedDlls = if (assemblyDirectory.exists()) {
+                assemblyDirectory.walkTopDown()
+                    .filter { it.isFile && it.extension.equals("dll", ignoreCase = true) }
+                    .toList()
+            } else {
+                emptyList()
+            }
+            extractedDlls.forEach { source ->
+                copyDll(source, source.name, flattenedDirectory, filesByName)
+            }
+
+            log("التحقق من مكتبات Android monodroid…")
+            walkTree(context, monodroid) { name, uri ->
+                copyDll(context, uri, name, flattenedDirectory, filesByName)
+            }
+
+            if (assemblyDirectory.exists()) {
+                extractedDlls.forEach { source ->
+                    if (!source.delete()) throw IOException("تعذّر نقل مكتبة اللعبة: ${source.name}")
+                }
+            } else if (!assemblyDirectory.mkdirs()) {
+                throw IOException("تعذّر إنشاء assets/$TARGET.")
+            }
+            for (staged in flattenedDirectory.listFiles().orEmpty()) {
+                val destination = File(assemblyDirectory, staged.name)
+                if (destination.exists() && !destination.delete()) {
+                    throw IOException("تعذّر استبدال ${staged.name} في مجلد Release.")
+                }
+                if (!staged.renameTo(destination)) {
+                    throw IOException("تعذّر حفظ ${staged.name} في مجلد Release.")
+                }
+            }
+            removeEmptyDirectories(assemblyDirectory)
+            val result = assemblyDirectory.listFiles().orEmpty()
+                .filter { it.isFile && it.extension.equals("dll", ignoreCase = true) }
+            log("أُضيفت ${result.size} مكتبة DLL إلى assets/$TARGET/.")
+            return result
+        } finally {
+            flattenedDirectory.deleteRecursively()
+        }
+    }
+
+    private fun walkTree(
+        context: Context,
+        tree: Uri,
+        onDll: (String, Uri) -> Unit
+    ) {
+        if (!DocumentsContract.isTreeUri(tree)) {
+            throw IOException("اختر مجلدًا من منتقي ملفات Android.")
+        }
+        val rootId = DocumentsContract.getTreeDocumentId(tree)
+        val visited = HashSet<String>()
+
+        fun visit(documentId: String, depth: Int) {
+            if (depth > MAX_DEPTH) throw IOException("مجلد DLL متداخل أكثر من الحد المسموح.")
+            if (!visited.add(documentId)) return
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, documentId)
             val columns = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE
             )
-            val result = mutableListOf<Child>()
             context.contentResolver.query(childrenUri, columns, null, null, null)?.use { cursor ->
-                val idColumn =
-                    cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameColumn =
-                    cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeColumn =
-                    cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val idColumn = cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID
+                )
+                val nameColumn = cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                )
+                val mimeColumn = cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                )
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(nameColumn) ?: continue
                     val id = cursor.getString(idColumn) ?: continue
-                    val isDirectory =
+                    val directory =
                         cursor.getString(mimeColumn) == DocumentsContract.Document.MIME_TYPE_DIR
-                    val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-                    result += Child(name, id, uri, isDirectory)
+                    if (directory) {
+                        visit(id, depth + 1)
+                    } else if (name.endsWith(".dll", ignoreCase = true)) {
+                        onDll(name, DocumentsContract.buildDocumentUriUsingTree(tree, id))
+                    }
                 }
-            } ?: throw IOException("تعذّرت قراءة محتويات مجلد Mono.")
-            return result
+            } ?: throw IOException("تعذّرت قراءة مجلد DLL.")
         }
 
-        fun rootInfo(tree: Uri): Pair<String, String> {
-            if (!DocumentsContract.isTreeUri(tree)) {
-                throw IOException("اختر مجلدًا من منتقي ملفات Android.")
-            }
-            val id = DocumentsContract.getTreeDocumentId(tree)
-            val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-            val name = context.contentResolver.query(
-                uri,
-                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                val index = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
-            } ?: id.substringAfterLast(':')
-            return id to name
-        }
-
-        fun walk(
-            tree: Uri,
-            id: String,
-            prefix: String,
-            flattenDlls: Boolean,
-            depth: Int = 0
-        ) {
-            if (depth > MAX_DEPTH) throw IOException("تداخل مجلدات Mono أعمق من المسموح.")
-            for (child in children(tree, id)) {
-                if (child.isDirectory) {
-                    walk(
-                        tree,
-                        child.id,
-                        if (flattenDlls) prefix else prefix + child.name + "/",
-                        flattenDlls,
-                        depth + 1
-                    )
-                } else if (!flattenDlls || child.name.endsWith(".dll", ignoreCase = true)) {
-                    add(prefix + child.name, child.uri)
-                }
-            }
-        }
-
-        fun findDirectory(tree: Uri, id: String, name: String): Child? =
-            children(tree, id).firstOrNull {
-                it.isDirectory && it.name.equals(name, ignoreCase = true)
-            }
-
-        log("قراءة مكتبات C#…")
-        val (dataRootId, dataRootName) = rootInfo(data)
-        val dataChildren = children(data, dataRootId)
-        val assemblies = dataChildren.firstOrNull {
-            it.isDirectory && it.name.equals("Assemblies", ignoreCase = true)
-        }
-        val monoRoot = dataChildren.firstOrNull {
-            it.isDirectory && it.name.equals("Mono", ignoreCase = true)
-        }
-
-        if (assemblies != null) {
-            val monoLib = monoRoot?.let { findDirectory(data, it.id, "lib") }
-            if (monoLib != null) walk(data, monoLib.id, "", flattenDlls = true)
-            walk(data, assemblies.id, "", flattenDlls = false)
-        } else if (dataRootName.equals("Assemblies", ignoreCase = true)) {
-            walk(data, dataRootId, "", flattenDlls = false)
-        } else if (dataRootName.equals("Mono", ignoreCase = true)) {
-            walk(data, dataRootId, "", flattenDlls = true)
-        } else {
-            val monoLib = monoRoot?.let { findDirectory(data, it.id, "lib") }
-            if (monoLib != null) walk(data, monoLib.id, "", flattenDlls = true)
-            walk(data, dataRootId, "", flattenDlls = false)
-        }
-
-        if (bcl != null) {
-            val (bclRootId, _) = rootInfo(bcl)
-            val bclChildren = children(bcl, bclRootId)
-            if (bclChildren.none {
-                    !it.isDirectory && it.name.equals("mscorlib.dll", ignoreCase = true)
-                }
-            ) {
-                throw IOException("مجلد مكتبات Android المختار لا يحتوي mscorlib.dll.")
-            }
-            bclChildren.filter { it.isDirectory }.forEach {
-                walk(bcl, it.id, "", flattenDlls = true)
-            }
-            bclChildren.filter { !it.isDirectory && it.name.endsWith(".dll", ignoreCase = true) }
-                .forEach { add(it.name, it.uri) }
-        }
-
-        if (found.keys.none { it.substringAfterLast('/').equals("mscorlib.dll", true) }) {
-            throw IOException("لم يتم العثور على mscorlib.dll. اختر مجلد بيانات Mono.")
-        }
-        if (found.keys.none { it.substringAfterLast('/').equals("godotsharp.dll", true) }) {
-            throw IOException("لم يتم العثور على GodotSharp.dll في مجلد بيانات Mono.")
-        }
-        if (found.keys.none { it.substringAfterLast('/').equals("mono.android.dll", true) }) {
-            log("تنبيه: لم يتم العثور على Mono.Android.dll في المجلدين المختارين.")
-        }
-        if (bcl == null) log("تنبيه: لم تُختر مكتبات monodroid؛ قد لا تعمل مكتبات C# على Android.")
-        log("تم العثور على ${found.size} مكتبة/ملف Mono.")
-        return found.values.toList()
+        visit(rootId, 0)
     }
 
-    private data class Child(
-        val name: String,
-        val id: String,
-        val uri: Uri,
-        val isDirectory: Boolean
-    )
+    private fun copyDll(
+        context: Context,
+        uri: Uri,
+        name: String,
+        destination: File,
+        filesByName: MutableMap<String, File>
+    ) {
+        validateDllName(name)
+        val key = name.lowercase(Locale.ROOT)
+        val staged = File(destination, name)
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("تعذّر فتح مكتبة DLL: $name")
+        input.use { source ->
+            FileOutputStream(staged).use { target -> source.copyTo(target, BUFFER_SIZE) }
+        }
+        filesByName.put(key, staged)?.takeIf { it != staged }?.delete()
+    }
+
+    private fun copyDll(
+        source: File,
+        name: String,
+        destination: File,
+        filesByName: MutableMap<String, File>
+    ) {
+        validateDllName(name)
+        val key = name.lowercase(Locale.ROOT)
+        val staged = File(destination, name)
+        source.inputStream().use { input ->
+            FileOutputStream(staged).use { output -> input.copyTo(output, BUFFER_SIZE) }
+        }
+        filesByName.put(key, staged)?.takeIf { it != staged }?.delete()
+    }
+
+    private fun validateDllName(name: String) {
+        if (!name.endsWith(".dll", ignoreCase = true) ||
+            name.isBlank() || name == "." || name == ".." ||
+            name.contains('/') || name.contains('\\') || name.contains(':')
+        ) {
+            throw IOException("اسم DLL غير صالح: $name")
+        }
+    }
+
+    private fun removeEmptyDirectories(directory: File) {
+        directory.walkBottomUp()
+            .filter { it.isDirectory && it != directory && it.list().isNullOrEmpty() }
+            .forEach { it.delete() }
+    }
 }

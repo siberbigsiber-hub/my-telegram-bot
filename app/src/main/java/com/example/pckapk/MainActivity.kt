@@ -21,8 +21,8 @@ class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private var templateUri: Uri? = null
     private val packs = mutableListOf<PckFile>()
-    private var monoDataUri: Uri? = null
-    private var monoBclUri: Uri? = null
+    private var gameDllsUri: Uri? = null
+    private var monodroidUri: Uri? = null
     private var outputUri: Uri? = null
     private var busy = false
 
@@ -50,20 +50,20 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.btnPck).setOnClickListener {
             AlertDialog.Builder(this)
-                .setItems(arrayOf("اختيار ملفات PCK", "اختيار مجلد")) { _, which ->
+                .setItems(arrayOf("اختيار ملفات PCK أو EXE", "اختيار مجلد الحزم")) { _, which ->
                     if (which == 0) openDocument(REQUEST_PACKS, true) else openTree(REQUEST_TREE)
                 }
                 .show()
         }
         findViewById<Button>(R.id.btnMono).setOnClickListener {
-            openTree(REQUEST_MONO_DATA)
+            openTree(REQUEST_GAME_DLLS)
         }
         findViewById<Button>(R.id.btnBcl).setOnClickListener {
-            openTree(REQUEST_MONO_BCL)
+            openTree(REQUEST_MONODROID)
         }
         findViewById<Button>(R.id.btnClearMono).setOnClickListener {
-            monoDataUri = null
-            monoBclUri = null
+            gameDllsUri = null
+            monodroidUri = null
             showMono()
         }
         findViewById<Button>(R.id.btnClear).setOnClickListener {
@@ -140,49 +140,60 @@ class MainActivity : Activity() {
                     appendStatus("تعذّر قراءة المجلد: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
-            REQUEST_MONO_DATA -> {
+            REQUEST_GAME_DLLS -> {
                 if (uri == null) return
                 persistReadPermission(uri)
-                monoDataUri = uri
+                gameDllsUri = uri
                 showMono()
-                appendStatus("تم اختيار مجلد بيانات Mono.")
+                appendStatus("تم اختيار مجلد Game_DLLs.")
             }
-            REQUEST_MONO_BCL -> {
+            REQUEST_MONODROID -> {
                 if (uri == null) return
                 persistReadPermission(uri)
-                monoBclUri = uri
+                monodroidUri = uri
                 showMono()
-                appendStatus("تم اختيار مجلد مكتبات Android monodroid.")
+                appendStatus("تم اختيار مجلد monodroid؛ يجب أن يحتوي Mono.Android.dll.")
             }
         }
     }
 
     private fun listPckChildren(treeUri: Uri): List<PckFile> {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
-            treeUri,
-            DocumentsContract.getTreeDocumentId(treeUri)
-        )
         val result = mutableListOf<PckFile>()
         val columns = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE
         )
-        contentResolver.query(childrenUri, columns, null, null, null)?.use { cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (cursor.moveToNext()) {
-                val name = cursor.getString(nameColumn) ?: continue
-                if (!name.endsWith(".pck", ignoreCase = true)) continue
-                if (cursor.getString(mimeColumn) == DocumentsContract.Document.MIME_TYPE_DIR) continue
-                val fileUri = DocumentsContract.buildDocumentUriUsingTree(
-                    treeUri,
-                    cursor.getString(idColumn)
+        val visited = HashSet<String>()
+        fun visit(parentId: String, depth: Int) {
+            if (depth > 64) throw IllegalStateException("مجلدات الحزم متداخلة أكثر من الحد المسموح.")
+            if (!visited.add(parentId)) return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+            contentResolver.query(childrenUri, columns, null, null, null)?.use { cursor ->
+                val idColumn = cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID
                 )
-                result.add(PckFile(name, fileUri))
+                val nameColumn = cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                )
+                val mimeColumn = cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                )
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameColumn) ?: continue
+                    val id = cursor.getString(idColumn) ?: continue
+                    if (cursor.getString(mimeColumn) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        visit(id, depth + 1)
+                    } else if (isPackName(name)) {
+                        result.add(
+                            PckFile(name, DocumentsContract.buildDocumentUriUsingTree(treeUri, id))
+                        )
+                    }
+                }
             }
-        } ?: throw IllegalStateException("مزوّد الملفات لم يُرجع محتويات المجلد")
+                ?: throw IllegalStateException("مزوّد الملفات لم يُرجع محتويات المجلد")
+        }
+        visit(DocumentsContract.getTreeDocumentId(treeUri), 0)
         return result
     }
 
@@ -195,31 +206,18 @@ class MainActivity : Activity() {
     }
 
     private fun addPacks(selected: List<PckFile>) {
-        val pckFiles = selected.filter { it.name.endsWith(".pck", ignoreCase = true) }
+        val pckFiles = selected.filter { isPackName(it.name) }
         if (pckFiles.isEmpty()) {
-            appendStatus("لم يتم اختيار أي ملف بامتداد PCK.")
+            appendStatus("لم يتم اختيار أي ملف بامتداد PCK أو EXE.")
             return
         }
         pckFiles.forEach { pack ->
-            packs.removeAll { it.name.equals(pack.name, ignoreCase = true) }
+            packs.removeAll { it.uri == pack.uri }
             packs.add(pack)
         }
-        packs.sortWith(compareBy<PckFile>({ rank(it.name) }, { naturalKey(it.name) }))
         showPacks()
-        appendStatus("أُضيف ${pckFiles.size} ملف PCK.")
+        appendStatus("أُضيف ${pckFiles.size} ملف؛ الحزم تُعالج بالترتيب الظاهر ويمكن تغييره بالسهمين.")
     }
-
-    private fun rank(name: String): Int {
-        val lower = name.lowercase()
-        return when {
-            "core" in lower || "main" in lower -> 0
-            listOf("lang", "trans", "locale", "patch", "update").any { it in lower } -> 2
-            else -> 1
-        }
-    }
-
-    private fun naturalKey(name: String): String =
-        name.lowercase().replace(Regex("\\d+")) { it.value.padStart(12, '0') }
 
     private fun showPacks() {
         if (!::packList.isInitialized) return
@@ -246,7 +244,7 @@ class MainActivity : Activity() {
             packList.addView(row)
         }
         packSummary.text = if (packs.isEmpty()) {
-            "لم يتم اختيار ملفات PCK"
+            "لم يتم اختيار ملفات PCK أو EXE"
         } else {
             "الترتيب من الأعلى إلى الأسفل؛ الحزمة اللاحقة تستبدل الملفات المتكررة."
         }
@@ -269,12 +267,13 @@ class MainActivity : Activity() {
     private fun buildApk() {
         val template = templateUri ?: return
         if (packs.isEmpty()) return
-        if (monoDataUri == null && monoBclUri != null) {
-            appendStatus("تم اختيار monodroid دون مجلد بيانات Mono؛ لن تُستخدم مكتباته.")
+        val monodroid = monodroidUri
+        if (monodroid == null) {
+            appendStatus("اختر مجلد monodroid أولًا؛ يجب أن يحتوي Mono.Android.dll.")
+            return
         }
         val selectedPacks = packs.toList()
-        val monoData = monoDataUri
-        val monoBcl = monoBclUri
+        val gameDlls = gameDllsUri
         setBusy(true)
         outputUri = null
         installButton.visibility = View.GONE
@@ -283,7 +282,7 @@ class MainActivity : Activity() {
         worker.execute {
             try {
                 val result = ApkBuilder(applicationContext)
-                    .build(template, selectedPacks, monoData, monoBcl) { message ->
+                    .build(template, selectedPacks, gameDlls, monodroid) { message ->
                         runOnUiThread { appendStatus(message) }
                     }
                 runOnUiThread {
@@ -332,9 +331,9 @@ class MainActivity : Activity() {
     }
 
     private fun showMono() {
-        val dataLabel = monoDataUri?.let(::treeName) ?: "لم يتم الاختيار"
-        val bclLabel = monoBclUri?.let(::treeName) ?: "لم يتم الاختيار"
-        findViewById<TextView>(R.id.txtMono).text = "data: $dataLabel"
+        val dataLabel = gameDllsUri?.let(::treeName) ?: "اختياري"
+        val bclLabel = monodroidUri?.let(::treeName) ?: "مطلوب"
+        findViewById<TextView>(R.id.txtMono).text = "Game_DLLs: $dataLabel"
         findViewById<TextView>(R.id.txtBcl).text = "monodroid: $bclLabel"
     }
 
@@ -355,7 +354,8 @@ class MainActivity : Activity() {
 
     private fun updateControls() {
         if (!::buildButton.isInitialized) return
-        buildButton.isEnabled = !busy && templateUri != null && packs.isNotEmpty()
+        buildButton.isEnabled =
+            !busy && templateUri != null && packs.isNotEmpty() && monodroidUri != null
         findViewById<Button>(R.id.btnTemplate).isEnabled = !busy
         findViewById<Button>(R.id.btnPck).isEnabled = !busy
         findViewById<Button>(R.id.btnClear).isEnabled = !busy && packs.isNotEmpty()
@@ -394,10 +394,13 @@ class MainActivity : Activity() {
         const val REQUEST_TEMPLATE = 10
         const val REQUEST_PACKS = 11
         const val REQUEST_TREE = 12
-        const val REQUEST_MONO_DATA = 13
-        const val REQUEST_MONO_BCL = 14
+        const val REQUEST_GAME_DLLS = 13
+        const val REQUEST_MONODROID = 14
         const val APK_MIME = "application/vnd.android.package-archive"
     }
+
+    private fun isPackName(name: String): Boolean =
+        name.endsWith(".pck", ignoreCase = true) || name.endsWith(".exe", ignoreCase = true)
 }
 
 private fun <T> MutableList<T>.swap(first: Int, second: Int) {

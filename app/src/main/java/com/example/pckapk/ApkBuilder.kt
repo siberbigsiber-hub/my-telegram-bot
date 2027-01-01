@@ -53,15 +53,17 @@ class ApkBuilder(private val context: Context) {
     fun build(
         templateUri: Uri,
         packs: List<PckFile>,
-        monoData: Uri?,
-        monoBcl: Uri?,
+        gameDllsUri: Uri?,
+        monodroidUri: Uri,
         log: (String) -> Unit
     ): Uri {
-        require(packs.isNotEmpty()) { "اختر ملف PCK واحدًا على الأقل." }
+        if (packs.isEmpty()) throw IOException("اختر ملف PCK أو EXE واحدًا على الأقل.")
         val workDir = File(context.cacheDir, "apk-build-${System.nanoTime()}").apply {
             if (!mkdirs()) throw IOException("تعذّر إنشاء مجلد العمل.")
         }
         try {
+            log("التحقق من مجلد monodroid…")
+            MonoAssemblies.validateMonodroid(context, monodroidUri)
             val template = File(workDir, "template.apk")
             log("نسخ قالب Godot…")
             open(templateUri).use { input ->
@@ -69,16 +71,37 @@ class ApkBuilder(private val context: Context) {
             }
             validateTemplate(template)
 
-            val monoAssemblies =
-                if (monoData != null) MonoAssemblies.collect(context, monoData, monoBcl, log)
-                else emptyList()
+            val assetsDirectory = File(workDir, "assets").apply {
+                if (!mkdirs()) throw IOException("تعذّر إنشاء مجلد الأصول المؤقت.")
+            }
+            for (pack in packs) {
+                val extension = pack.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (extension != "pck" && extension != "exe") {
+                    throw IOException("نوع الملف غير مدعوم: ${pack.name}. اختر PCK أو EXE.")
+                }
+                log("فحص واستخراج ${pack.name}…")
+                PckUnpacker.unpack(context, pack.uri, pack.name, assetsDirectory, log)
+            }
 
-            val mergedPack = File(workDir, "main.pck")
-            PckMerger.merge(context.contentResolver, packs, mergedPack, log)
+            val projectBinary = File(assetsDirectory, "project.binary")
+            if (!projectBinary.isFile) {
+                throw IOException(
+                    "لم يتم العثور على assets/project.binary بعد استخراج الحزم؛ " +
+                        "تحقق من اختيار حزمة Godot الصحيحة."
+                )
+            }
+
+            MonoAssemblies.collect(
+                context = context,
+                gameDlls = gameDllsUri,
+                monodroid = monodroidUri,
+                assetsDirectory = assetsDirectory,
+                log = log
+            )
 
             val unsigned = File(workDir, "unsigned.apk")
-            log("إضافة الحزمة المدمجة وملف أوامر Godot إلى القالب…")
-            repack(template, mergedPack, unsigned, monoAssemblies, log)
+            log("إعادة حزم APK مع الموارد المفكوكة…")
+            repack(template, assetsDirectory, unsigned)
             val signed = File(workDir, "signed.apk")
             log("توقيع APK…")
             sign(unsigned, signed)
@@ -93,62 +116,62 @@ class ApkBuilder(private val context: Context) {
 
     private fun validateTemplate(file: File) {
         ZipFile(file).use { zip ->
-            if (zip.getEntry("AndroidManifest.xml") == null || zip.getEntry("classes.dex") == null) {
-                throw IOException("قالب APK غير صالح أو لا يحتوي على تطبيق Android قابل للتشغيل.")
+            if (zip.getEntry("AndroidManifest.xml") == null ||
+                zip.getEntry("classes.dex") == null
+            ) {
+                throw IOException("قالب APK غير صالح أو لا يحتوي تطبيق Android قابلًا للتشغيل.")
             }
         }
     }
 
-    private fun repack(
-        template: File,
-        mainPack: File,
-        outputFile: File,
-        assemblies: List<PckFile>,
-        log: (String) -> Unit
-    ) {
-        val commandLine = commandLine(listOf("--main-pack", "res://main.pck"))
-        val counter = CountingStream(BufferedOutputStream(FileOutputStream(outputFile)))
+    private fun repack(template: File, assetsDirectory: File, outputFile: File) {
+        val assetFiles = assetsDirectory.walkTopDown()
+            .filter { it.isFile }
+            .toList()
+        val replacementNames = assetFiles.map { relativeAssetPath(assetsDirectory, it) }.toSet()
+        val retainedTemplateEntries = mutableListOf<ZipEntry>()
         val names = HashSet<String>()
-        val replacementPaths = assemblies.map { "assets/${it.name}" }.toSet()
+
         ZipFile(template).use { input ->
-            ZipOutputStream(counter, StandardCharsets.UTF_8).use { output ->
+            val entries = input.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (isLegacyAssetEntry(entry.name) || entry.name in replacementNames) continue
+                if (!names.add(entry.name)) {
+                    throw IOException("اسم ZIP مكرر في قالب APK: ${entry.name}")
+                }
+                retainedTemplateEntries += entry
+            }
+        }
+        val finalCount = retainedTemplateEntries.size + assetFiles.size
+        if (finalCount > MAX_ZIP_ENTRIES) {
+            throw IOException(
+                "عدد إدخالات APK سيكون $finalCount، وهو يتجاوز حد الأمان $MAX_ZIP_ENTRIES " +
+                    "قبل حد ZIP القديم البالغ 65,535."
+            )
+        }
+        for (asset in assetFiles) {
+            val name = relativeAssetPath(assetsDirectory, asset)
+            if (!names.add(name)) throw IOException("اسم مورد مكرر في assets/: $name")
+        }
+        if (assetFiles.none { it == File(assetsDirectory, "project.binary") }) {
+            throw IOException("المورد assets/project.binary مفقود بعد استخراج الحزم.")
+        }
+
+        val counter = CountingStream(BufferedOutputStream(FileOutputStream(outputFile)))
+        ZipFile(template).use { input ->
+            ZipOutputStream(counter).use { output ->
                 output.setLevel(6)
                 val buffer = ByteArray(BUFFER_SIZE)
-                val entries = input.entries()
-                while (entries.hasMoreElements()) {
-                    val entry = entries.nextElement()
-                    if (isSignatureFile(entry.name) ||
-                        entry.name == MAIN_PACK_PATH ||
-                        entry.name == COMMAND_LINE_PATH ||
-                        entry.name in replacementPaths
-                    ) continue
-                    if (!names.add(entry.name)) throw IOException("اسم ZIP مكرر في القالب: ${entry.name}")
-                    copyEntry(input, entry, output, counter, buffer)
+                for (entry in retainedTemplateEntries) {
+                    copyTemplateEntry(input, entry, output, counter, buffer)
                 }
-
-                log("إضافة main.pck…")
-                val packEntry = ZipEntry(MAIN_PACK_PATH).apply { time = FIXED_TIME }
-                val (packSize, packCrc) = checksum(mainPack)
-                putStored(output, counter, packEntry, packSize, packCrc, 4)
-                FileInputStream(mainPack).use { it.copyTo(output, BUFFER_SIZE) }
-                output.closeEntry()
-
-                val commandEntry = ZipEntry(COMMAND_LINE_PATH).apply { time = FIXED_TIME }
-                val commandCrc = CRC32().apply { update(commandLine) }.value
-                putStored(output, counter, commandEntry, commandLine.size.toLong(), commandCrc, 4)
-                output.write(commandLine)
-                output.closeEntry()
-
-                for (assembly in assemblies) {
-                    val entryName = "assets/${assembly.name}"
-                    if (!names.add(entryName)) {
-                        throw IOException("مسار Mono مكرر في APK: $entryName")
-                    }
-                    log("إضافة ${assembly.name}…")
-                    val (size, crc) = checksum(assembly.uri)
-                    val assemblyEntry = ZipEntry(entryName).apply { time = FIXED_TIME }
-                    putStored(output, counter, assemblyEntry, size, crc, 4)
-                    open(assembly.uri).use { it.copyTo(output, BUFFER_SIZE) }
+                for (file in assetFiles) {
+                    val name = relativeAssetPath(assetsDirectory, file)
+                    val entry = ZipEntry(name).apply { time = FIXED_TIME }
+                    val (size, crc) = checksum(file)
+                    putStored(output, counter, entry, size, crc, 4)
+                    FileInputStream(file).use { it.copyTo(output, BUFFER_SIZE) }
                     output.closeEntry()
                 }
             }
@@ -158,35 +181,54 @@ class ApkBuilder(private val context: Context) {
         }
     }
 
-    private fun copyEntry(
+    private fun copyTemplateEntry(
         input: ZipFile,
         entry: ZipEntry,
         output: ZipOutputStream,
         counter: CountingStream,
         buffer: ByteArray
     ) {
+        val isAsset = entry.name == "assets" || entry.name.startsWith("assets/")
+        val stored = isAsset || entry.method == ZipEntry.STORED
         val copy = ZipEntry(entry.name).apply {
             time = entry.time
             comment = entry.comment
-            method = entry.method
         }
-        if (entry.method == ZipEntry.STORED) {
-            copy.size = entry.size
-            copy.compressedSize = entry.size
-            copy.crc = entry.crc
-            putStored(
-                output,
-                counter,
-                copy,
-                entry.size,
-                entry.crc,
-                if (entry.name.startsWith("lib/") && entry.name.endsWith(".so")) 16 * 1024 else 4
-            )
+        if (stored) {
+            val (size, crc) = checksum(input, entry, buffer)
+            val alignment = if (entry.name.startsWith("lib/") &&
+                entry.name.endsWith(".so", ignoreCase = true)
+            ) {
+                16 * 1024
+            } else {
+                4
+            }
+            putStored(output, counter, copy, size, crc, alignment)
         } else {
+            copy.method = ZipEntry.DEFLATED
             output.putNextEntry(copy)
         }
         input.getInputStream(entry).use { it.copyTo(output, buffer.size) }
         output.closeEntry()
+    }
+
+    private fun isLegacyAssetEntry(name: String): Boolean =
+        name == "assets/_cl_" ||
+            name.startsWith("assets/_cl_/") ||
+            name == "assets/main.pck"
+
+    private fun relativeAssetPath(root: File, file: File): String {
+        val rootPath = root.canonicalFile.toPath()
+        val filePath = file.canonicalFile.toPath()
+        if (!filePath.startsWith(rootPath) || filePath == rootPath) {
+            throw IOException("مسار أصل غير آمن: ${file.path}")
+        }
+        val relative = rootPath.relativize(filePath).toString().replace(File.separatorChar, '/')
+        val parts = relative.split('/')
+        if (parts.any { it.isBlank() || it == "." || it == ".." || it.contains(':') }) {
+            throw IOException("مسار أصل غير صالح: $relative")
+        }
+        return "assets/$relative"
     }
 
     private fun putStored(
@@ -202,8 +244,10 @@ class ApkBuilder(private val context: Context) {
         entry.compressedSize = size
         entry.crc = crc
         val nameLength = entry.name.toByteArray(StandardCharsets.UTF_8).size
-        val prefix = counter.count + LOCAL_HEADER_SIZE + nameLength + ALIGNMENT_FIELD_SIZE
-        val padding = ((alignment - (prefix % alignment)) % alignment).toInt()
+        val fixedPrefix = counter.count + LOCAL_HEADER_SIZE + nameLength + ALIGNMENT_FIELD_SIZE
+        val padding = (0 until alignment).firstOrNull { candidate ->
+            (fixedPrefix + candidate) % alignment == 0
+        } ?: 0
         entry.extra = ByteBuffer.allocate(ALIGNMENT_FIELD_SIZE + padding)
             .order(ByteOrder.LITTLE_ENDIAN)
             .putShort(ALIGNMENT_EXTRA_ID.toShort())
@@ -214,20 +258,6 @@ class ApkBuilder(private val context: Context) {
                 for (i in 0 until padding) bytes[ALIGNMENT_FIELD_SIZE + i] = 0
             }
         output.putNextEntry(entry)
-    }
-
-    private fun commandLine(arguments: List<String>): ByteArray {
-        val output = java.io.ByteArrayOutputStream()
-        fun writeInt(value: Int) {
-            output.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array())
-        }
-        writeInt(arguments.size)
-        for (argument in arguments) {
-            val bytes = argument.toByteArray(StandardCharsets.UTF_8)
-            writeInt(bytes.size)
-            output.write(bytes)
-        }
-        return output.toByteArray()
     }
 
     private fun sign(input: File, output: File) {
@@ -246,7 +276,7 @@ class ApkBuilder(private val context: Context) {
 
     private fun signingIdentity(): Pair<PrivateKey, X509Certificate> {
         val alias = "pckapk-local-signing-key"
-        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val keyStore = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!keyStore.containsAlias(alias)) {
             val start = Calendar.getInstance()
             val end = Calendar.getInstance().apply { add(Calendar.YEAR, 25) }
@@ -316,11 +346,10 @@ class ApkBuilder(private val context: Context) {
         return size to crc.value
     }
 
-    private fun checksum(uri: Uri): Pair<Long, Long> {
+    private fun checksum(zip: ZipFile, entry: ZipEntry, buffer: ByteArray): Pair<Long, Long> {
         val crc = CRC32()
         var size = 0L
-        open(uri).use { input ->
-            val buffer = ByteArray(BUFFER_SIZE)
+        zip.getInputStream(entry).use { input ->
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
@@ -334,14 +363,6 @@ class ApkBuilder(private val context: Context) {
     private fun open(uri: Uri): InputStream =
         context.contentResolver.openInputStream(uri) ?: throw IOException("تعذّر فتح الملف المحدد.")
 
-    private fun isSignatureFile(name: String): Boolean {
-        if (!name.startsWith("META-INF/", ignoreCase = true)) return false
-        val leaf = name.substringAfterLast('/').uppercase(Locale.ROOT)
-        return leaf == "MANIFEST.MF" || leaf == "INDEX.LIST" || leaf.startsWith("SIG-") ||
-            leaf.endsWith(".SF") || leaf.endsWith(".RSA") ||
-            leaf.endsWith(".DSA") || leaf.endsWith(".EC")
-    }
-
     private fun outputFileName(firstPackName: String): String {
         val base = firstPackName.substringBeforeLast('.', firstPackName)
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -351,10 +372,9 @@ class ApkBuilder(private val context: Context) {
     }
 
     private companion object {
-        const val MAIN_PACK_PATH = "assets/main.pck"
-        const val COMMAND_LINE_PATH = "assets/_cl_"
         const val APK_MIME = "application/vnd.android.package-archive"
         const val BUFFER_SIZE = 64 * 1024
+        const val MAX_ZIP_ENTRIES = 64_000
         const val FIXED_TIME = 1_600_000_000_000L
         const val LOCAL_HEADER_SIZE = 30L
         const val ALIGNMENT_FIELD_SIZE = 6
