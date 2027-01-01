@@ -13,11 +13,11 @@ import java.security.MessageDigest
 
 object PckUnpacker {
     private const val MAGIC = 0x43504447
-    private const val PACK_DIRECTORY_ENCRYPTED = 1
-    private const val PACK_RELATIVE_FILE_BASE = 2
-    private const val PACK_SPARSE_BUNDLE = 4
-    private const val FILE_ENCRYPTED = 1
-    private const val FILE_REMOVED = 2
+    private const val PACK_DIRECTORY_ENCRYPTED = 1L
+    private const val PACK_RELATIVE_FILE_BASE = 2L
+    private const val PACK_SPARSE_BUNDLE = 4L
+    private const val FILE_ENCRYPTED = 1L
+    private const val FILE_REMOVED = 2L
     private const val MAX_ENTRIES = 500_000
     private const val MAX_PATH_BYTES = 1024 * 1024
     private const val BUFFER_SIZE = 64 * 1024

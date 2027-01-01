@@ -246,7 +246,7 @@ class ApkBuilder(private val context: Context) {
         val nameLength = entry.name.toByteArray(StandardCharsets.UTF_8).size
         val fixedPrefix = counter.count + LOCAL_HEADER_SIZE + nameLength + ALIGNMENT_FIELD_SIZE
         val padding = (0 until alignment).firstOrNull { candidate ->
-            (fixedPrefix + candidate) % alignment == 0
+            (fixedPrefix + candidate.toLong()) % alignment.toLong() == 0L
         } ?: 0
         entry.extra = ByteBuffer.allocate(ALIGNMENT_FIELD_SIZE + padding)
             .order(ByteOrder.LITTLE_ENDIAN)
