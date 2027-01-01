@@ -12,7 +12,7 @@ import java.nio.channels.FileChannel
 import java.security.MessageDigest
 
 object PckUnpacker {
-    private const val MAGIC = 0x43504447
+    private const val MAGIC = 0x43504447L
     private const val PACK_DIRECTORY_ENCRYPTED = 1L
     private const val PACK_RELATIVE_FILE_BASE = 2L
     private const val PACK_SPARSE_BUNDLE = 4L
@@ -133,7 +133,9 @@ object PckUnpacker {
         }
 
         val fixedHeader = read(channel, start, 20, end)
-        if (fixedHeader.int != MAGIC) throw IOException("$name: ترويسة GDPC غير صالحة.")
+        if (Integer.toUnsignedLong(fixedHeader.int) != MAGIC) {
+            throw IOException("$name: ترويسة GDPC غير صالحة.")
+        }
         val format = fixedHeader.int
         if (format !in 1..3) throw IOException("$name: صيغة PCK رقم $format غير مدعومة.")
         val engineMajor = Integer.toUnsignedLong(fixedHeader.int)
